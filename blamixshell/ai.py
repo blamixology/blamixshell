@@ -272,8 +272,17 @@ def _request(cfg: Config, r: Prepared, max_tokens: int, effort: str):
         return cfg.endpoint + "/v1/messages", headers, body
     headers = {"Authorization": f"Bearer {cfg.api_key}"} if cfg.api_key else {}
     body = {"model": cfg.model, "messages": chat, "stream": True}
-    path = "/chat/completions" if cfg.provider == "openai" else "/api/chat"
-    return cfg.endpoint + path, headers, body
+    if cfg.provider == "openai":
+        return cfg.endpoint + "/chat/completions", headers, body
+    body["options"] = {"num_ctx": _ollama_context(len(r.system) + len(r.user))}
+    return cfg.endpoint + "/api/chat", headers, body
+
+
+def _ollama_context(chars: int) -> int:
+    """Ollama cuts off, without saying so, what doesn't fit its own (often small) context. Ask for enough: about
+    three characters a token plus room for the answer, in few sizes because a new size reloads the model."""
+    needed = chars // 3 + 4096
+    return next((size for size in (8192, 16384) if needed <= size), 32768)
 
 
 def _json(text: str) -> dict:

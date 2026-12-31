@@ -124,6 +124,13 @@ def test_ollama_needs_no_key(fake):
     assert path == "/api/chat" and "authorization" not in headers
 
 
+def test_ollama_is_asked_for_enough_context(fake):
+    fake.body = '{"message":{"content":"OK"},"done":true,"done_reason":"stop"}\n'
+    for size in (10, 30_000, ai_prompts.MAX_DATA):
+        ask(cfg(fake, "ollama"), user="a" * size)
+    assert [body["options"]["num_ctx"] for _path, _headers, body in fake.requests] == [8192, 16384, 32768]
+
+
 def test_what_is_sent_is_masked_and_the_answer_restored(fake):
     c = cfg(fake, mask_hosts=True)
     fake.body = anthropic_reply("check [ho", "st-1] at [ip-1]")
