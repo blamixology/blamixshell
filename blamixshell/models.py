@@ -119,6 +119,7 @@ class Server:
     eic: bool = False               # EC2 Instance Connect: push a one-time key before connecting
     log_commands: bool = False      # write the commands typed here to the command log
     record_sessions: bool = False   # record every session's full output to a file
+    ai_off: bool = False            # never send anything from this server to an AI model
     notes: str = ""
     last_connected: float = 0.0
     connect_count: int = 0
@@ -216,6 +217,8 @@ class Store:
         self.snippets: list[Snippet] = []
         self.groups: set[str] = set()   # explicit (possibly empty) groups
         self.group_colors: dict[str, str] = {}
+        self.group_ai_off: set[str] = set()     # groups that never send anything to an AI model
+        self.ai_keys: dict[str, str] = {}       # AI provider API keys (ai.key_id -> key)
         self.notify = lambda message: None   # the UI shows merge/sync messages through this
         if backup_dir is None:
             from .paths import data_dir
@@ -232,6 +235,8 @@ class Store:
             self.servers[s.id] = s
         self.snippets = [Snippet(**d) for d in data.get("snippets", [])]
         self.groups = set(data.get("groups", []))
+        self.group_ai_off = set(data.get("group_ai_off", []))
+        self.ai_keys = {k: v for k, v in (data.get("ai_keys") or {}).items() if v}
         if "snippets" not in data:
             self.snippets = [
                 Snippet("Disk usage", "df -h"),
@@ -248,6 +253,8 @@ class Store:
             "snippets": [asdict(s) for s in self.snippets],
             "groups": sorted(self.groups),
             "group_colors": dict(sorted(self.group_colors.items())),
+            "group_ai_off": sorted(self.group_ai_off),
+            "ai_keys": dict(sorted(self.ai_keys.items())),
         }
 
     # ---- saving, sync and backups ---------------------------------------------
@@ -370,6 +377,7 @@ class Store:
             self.snippets.append(sn)
             snips += 1
         self.groups |= set(data.get("groups", []))
+        self.group_ai_off |= set(data.get("group_ai_off", []))      # an opt-out is never lost
         for g, col in (data.get("group_colors") or {}).items():
             self.group_colors.setdefault(g, col)
         self.save()
@@ -416,6 +424,29 @@ class Store:
             self.group_colors.pop(path, None)
         self.save()
 
+    # ---- AI: what may be sent, and the provider keys ----------------------------
+    def group_ai_blocked(self, path: str) -> bool:
+        """The group or one of its parents opted out."""
+        parts = path.split("/") if path else []
+        return any("/".join(parts[:i]) in self.group_ai_off for i in range(1, len(parts) + 1))
+
+    def ai_allowed(self, server: Server) -> bool:
+        return not server.ai_off and not self.group_ai_blocked(server.group)
+
+    def set_group_ai_off(self, path: str, off: bool) -> None:
+        if off:
+            self.group_ai_off.add(path)
+        else:
+            self.group_ai_off.discard(path)
+        self.save()
+
+    def set_ai_key(self, key_id: str, key: str) -> None:
+        if key:
+            self.ai_keys[key_id] = key
+        else:
+            self.ai_keys.pop(key_id, None)
+        self.save()
+
     def all_groups(self) -> list[str]:
         out = set(self.groups)
         for s in self.servers.values():
@@ -437,6 +468,8 @@ class Store:
                        for g in self.groups}
         self.group_colors = {((new + g[len(old):]) if (g == old or g.startswith(old + "/")) else g): c
                              for g, c in self.group_colors.items()}
+        self.group_ai_off = {(new + g[len(old):]) if (g == old or g.startswith(old + "/")) else g
+                             for g in self.group_ai_off}
         self.save()
 
     def delete_group(self, group: str) -> None:
@@ -444,10 +477,12 @@ class Store:
         parent = group.rsplit("/", 1)[0] if "/" in group else ""
         for s in self.servers.values():
             if s.group == group or s.group.startswith(group + "/"):
+                s.ai_off = s.ai_off or self.group_ai_blocked(s.group)    # moving up never opts back in
                 s.group = parent
         self.groups = {g for g in self.groups if not (g == group or g.startswith(group + "/"))}
         self.group_colors = {g: c for g, c in self.group_colors.items()
                              if not (g == group or g.startswith(group + "/"))}
+        self.group_ai_off = {g for g in self.group_ai_off if not (g == group or g.startswith(group + "/"))}
         self.save()
 
     def recent(self, n: int = 8) -> list[Server]:
@@ -514,6 +549,15 @@ def merge_vault_data(base: dict, ours: dict, theirs: dict) -> tuple[dict, int]:
         if v:
             colors[g] = v
     out["group_colors"] = dict(sorted(colors.items()))
+    bo_, oo_, to_ = (set(x.get("group_ai_off", [])) for x in (base, ours, theirs))
+    out["group_ai_off"] = sorted((oo_ & to_) | (oo_ - bo_) | (to_ - bo_))
+    bk, ok, tk = (x.get("ai_keys") or {} for x in (base, ours, theirs))
+    keys = {}
+    for k in set(ok) | set(tk):
+        v = tk.get(k) if ok.get(k) == bk.get(k) else ok.get(k)
+        if v:
+            keys[k] = v
+    out["ai_keys"] = dict(sorted(keys.items()))
     return out, conflicts
 
 

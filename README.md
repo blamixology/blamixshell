@@ -235,6 +235,47 @@ When an update is found, an **Update x.y.z** button appears in the status bar. I
 - **Portable Windows folder:** *Install & restart* downloads the new zip, swaps the program files after BlamixShell closes (your `data` folder is never touched), and restarts.
 - **macOS / Linux / pip / source:** *Release page* opens the download page (or use `pipx upgrade blamixshell` / `git pull`).
 
+## AI (optional, off by default)
+
+In **Settings → AI** you choose your own provider (Claude, any OpenAI-compatible server such as LM Studio or vLLM, or Ollama on your computer), test it, and try the masking. Then you can ask for explanations and commands; nothing is sent unless you ask:
+
+- **A command from your words:** `Ctrl+Shift+A` (or the palette), type what it should do, and you get one command with a line on what it does and a label: only reads, changes something, or can destroy. **Insert at the prompt** types it without pressing Enter; **Save as snippet** keeps it. In the command log it is marked `ai`.
+- **Session notes:** *Session notes* (palette or terminal menu) lists your recordings and command log days. Make a ticket note or a runbook of one, or have snippets proposed; you tick the ones to save.
+- **Forms from your words:** the cron job, systemd timer, new service and firewall rule windows have a **Fill with AI** line. It only fills the fields: check them, then create as usual. A compose file has **Review with AI**.
+- **What's wrong with this server?** **Diagnose** in the dashboard reads the report, the busiest processes and the newest errors, and lists what it finds, most serious first; double-click a finding to open the tab it came from.
+- **What happened at an alert:** select it in the alerts history and press **Explain**. The server must be connected: its logs from that time are read.
+- **In reports:** `blamixshell report web-1 --explain` puts a short written summary at the top, marked as written by AI.
+- **For AI assistants (MCP):** Claude Code, Claude Desktop and others can use your servers through BlamixShell, see below.
+- **From the CLI:** `blamixshell ask web-1 "show the 10 biggest files under /var"` prints the command; `--run` asks before running it (`yes` in full for a destructive one). Set the provider up in the desktop app first.
+
+- **Terminal:** select output or an error, then press `Ctrl+Shift+X`, the **?** button of the pane, or Shift+right-click. The answer appears in a panel beside the terminal. Multi-line pastes offer **Explain first**.
+- **Dashboard:** **Explain errors** on the Logs tab, and **Explain** in a security finding's details.
+- **Commands:** **Explain** in Snippets, or *Explain a command…* in the command palette.
+
+The first time for each kind of question you see exactly what will be sent; **What was sent** shows it again. Nothing is run for you; the label is a help, not a guarantee, so read a command before you press Enter. More is planned in [roadmap2.md](roadmap2.md).
+
+- Passwords, private keys and tokens are removed before anything is sent; host names and IP addresses too, if you turn that on. This is pattern matching and can miss things.
+- **Never send anything from this server** (server editor → Advanced) and **Never send to AI** (right-click a group).
+- The API key is stored in the encrypted vault. An older BlamixShell that saves a shared vault drops the key and the opt-outs.
+- Administrators can remove the features: `AI=0` (see below).
+
+### AI assistants (MCP)
+
+`blamixshell mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so an assistant can look at your servers without getting your passwords or keys. It needs no provider set up in BlamixShell: the assistant brings its own model, and **what it reads goes to that model**.
+
+In Claude Code, with the installed Windows app:
+
+```
+claude mcp add blamixshell -- "C:\Program Files\BlamixShell\BlamixShell.exe" mcp
+```
+
+From source, the command is `python -m blamixshell mcp`.
+
+- **Tools:** `list_servers` (names, groups and tags, no addresses or accounts), `show` (any dashboard tab), `report`, `read_log`.
+- **Running commands** is off. Add `--allow-run` after `mcp` and each command waits for your click in a BlamixShell window; needs the desktop app.
+- Only saved servers, with host keys you already trust and saved passwords or keys. Opted-out servers don't exist for it, secrets are masked in what it gets back, and every call is written to the command log.
+- **Unlocking:** with "Remember on this Windows account" it starts silently; otherwise BlamixShell asks for the master password in a window. A Linux server without the desktop app can't unlock it yet.
+
 ## Offline and managed installs
 
 BlamixShell has no account, no telemetry and no license server. The only thing it ever contacts on its own is the update check (one request to `api.github.com`, at most daily), which an administrator can turn off for everyone:
@@ -252,6 +293,8 @@ msiexec /i BlamixShell-x.y.z-x64.msi /qn ALLUSERS=2 MSIINSTALLPERUSER=1 UPDATECH
   update_check = false
   ```
 - **Environment:** `BLAMIXSHELL_UPDATE_CHECK=0`.
+
+The AI features are locked off the same ways: MSI property `AI=0`, registry value `AI` = `0`, `ai = false` under `[policy]` in `policy.ini`, or `BLAMIXSHELL_AI=0`. Any of them saying off wins.
 
 Updates on offline machines: **Help → Install update from file…** (see *Updates*). The AWS features only talk to AWS through your AWS CLI when you use them.
 
@@ -304,6 +347,8 @@ blamixshell/
                    following `ssh other` typed in a terminal, through the first server's own ssh
   oskey.py         unlock with the Windows account (DPAPI)
   report.py        Markdown / JSON server report
+  ai.py            Qt-free AI core (Claude, OpenAI-compatible, Ollama); redact.py: masking;
+                   ai_prompts.py: what the features send; ai_ui.py: Settings → AI
   vault.py         AES-256-GCM + scrypt encrypted store
   models.py        Server / Tunnel / Snippet / Store
   links.py         project, docs and donation links

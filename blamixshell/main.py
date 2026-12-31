@@ -6,6 +6,10 @@ import sys
 
 
 def main() -> None:
+    # BlamixShell.exe mcp: the MCP server for AI assistants, over the pipes we were started with
+    if len(sys.argv) > 1 and sys.argv[1] in ("mcp", "--mcp"):
+        from . import mcp_server
+        sys.exit(mcp_server.main("--allow-run" in sys.argv[2:]))
     from .handoff import parse_args
     request = parse_args(sys.argv[1:])        # --connect <server or user@host:port> [--key FILE] [--jump SERVER]
     # Chromium flags must be set before QtWebEngine starts

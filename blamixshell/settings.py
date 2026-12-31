@@ -81,6 +81,11 @@ DEFAULTS = {
     "focus_mode": False,            # hide the server list, toolbar, status bar and files: tabs + terminal only
     "health_alerts": False,         # warn when the active server runs low on disk / memory (opt-in)
     "health_interval": 5,           # seconds between health samples
+    "ai_provider": "",              # "" = AI off; "anthropic" | "openai" | "ollama" (see ai.py)
+    "ai_model": "",                 # "" = the provider's default
+    "ai_endpoint": "",              # "" = the provider's default
+    "ai_mask_hosts": False,         # also hide host names, IP and e-mail addresses before sending
+    "ai_seen": [],                  # "kind|provider|server" whose "what will be sent" was accepted
     "skip_version": "",
     "last_update_check": 0,
 }

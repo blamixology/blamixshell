@@ -9,7 +9,8 @@
     msiexec /i BlamixShell.msi /qn ALLUSERS=1                        (all users)
     msiexec /i BlamixShell.msi /qn ALLUSERS=2 MSIINSTALLPERUSER=1    (current user)
   Managed / offline networks: UPDATECHECK=0 turns the update check off and locks the
-  setting (UPDATECHECK=1 forces it on). The choice is kept on later upgrades.
+  setting (UPDATECHECK=1 forces it on). AI=0 removes the AI features (AI=1 leaves the choice
+  to the user). Both choices are kept on later upgrades.
 
   Build: see packaging/windows/build_msi.ps1
 -->
@@ -64,6 +65,15 @@
     </Property>
     <SetProperty Id="UPDATECHECK" Value="[SAVED_UPDATECHECK]" After="AppSearch" Sequence="both"
                  Condition="NOT UPDATECHECK AND SAVED_UPDATECHECK" />
+    <!-- AI=0|1: admin policy for the AI features (read by ai.policy), remembered the same way. -->
+    <Property Id="AI" Secure="yes" />
+    <Property Id="SAVED_AI" Secure="yes">
+      <RegistrySearch Id="FindAIMachine" Root="HKLM" Key="Software\BlamixShell" Name="AI" Type="raw"
+                      Bitness="always64" />
+      <RegistrySearch Id="FindAIUser" Root="HKCU" Key="Software\BlamixShell" Name="AI" Type="raw" />
+    </Property>
+    <SetProperty Action="SetAIFromSaved" Id="AI" Value="[SAVED_AI]" After="AppSearch" Sequence="both"
+                 Condition="NOT AI AND SAVED_AI" />
 
     <CustomAction Id="BlockOverMachineCopy"
                   Error="BlamixShell is already installed for all users (in Program Files). Choose &quot;Install for all users&quot; to upgrade it, or uninstall it first from Settings &gt; Apps." />
@@ -125,6 +135,11 @@
                  Guid="0b6f1d52-3c8e-4d0a-9f3e-6a2b9c5d7e41">
         <RegistryValue Root="HKMU" Key="Software\BlamixShell" Name="UpdateCheck" Type="string"
                        Value="[UPDATECHECK]" KeyPath="yes" />
+      </Component>
+      <Component Id="AIPolicy" Directory="APPLICATIONFOLDER" Condition="AI"
+                 Guid="3d8a1c47-92b5-4f6e-8a1d-7c0e5b42f9a6">
+        <RegistryValue Root="HKMU" Key="Software\BlamixShell" Name="AI" Type="string" Value="[AI]"
+                       KeyPath="yes" />
       </Component>
     </Feature>
 

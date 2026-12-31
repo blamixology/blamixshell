@@ -20,12 +20,12 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QCh
                                QProgressBar, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
                                QTabWidget, QVBoxLayout, QWidget)
 
-from . import collect, cron, loglines, reconnect
+from . import ai, ai_prompts, collect, cron, loglines, reconnect
 from . import system as sysinfo
 from . import dashboard as d
 from .tablekeys import auto_key
 from . import firewall as fw
-from . import compose, docker, packages, report, security, sshkeys, storage, timers, units
+from . import collect, compose, docker, packages, report, security, sshkeys, storage, timers, units
 from .theme import C, blend, icon, style_window
 
 REFRESH_MS = 5000
@@ -307,7 +307,8 @@ class _SshKeysDialog(QDialog):
 
 
 class _ViewDialog(QDialog):
-    def __init__(self, title: str, text: str, parent=None):
+    def __init__(self, title: str, text: str, parent=None, explain=None):
+        """`explain(dialog)`: adds an Explain button."""
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(720, 460)
@@ -318,6 +319,8 @@ class _ViewDialog(QDialog):
         view.setPlainText(text.rstrip() or "(empty)")
         lay.addWidget(view, 1)
         bb = QDialogButtonBox(QDialogButtonBox.Close)
+        if explain:
+            bb.addButton("Explain", QDialogButtonBox.ActionRole).clicked.connect(lambda _c=False: explain(self))
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
@@ -759,15 +762,7 @@ class _CronJobDialog(QDialog):
             if parts.out != cron.OUT_DEFAULT or parts.folder or parts.login:
                 self.more.setChecked(True)
             self.enabled.setChecked(entry.enabled)
-            kind, p = cron.classify(entry.schedule)
-            self.kind.setCurrentIndex(self.kind.findData(kind))
-            self.every.setValue(p.get("every", 5))
-            self.minute.setValue(p.get("minute", 0))
-            from PySide6.QtCore import QTime
-            self.time.setTime(QTime(p.get("hour", 0), p.get("minute", 0)))
-            self.weekday.setCurrentIndex(max(0, self.weekday.findData(p.get("weekday", 1))))
-            self.day.setValue(p.get("day", 1))
-            self.custom.setText(entry.schedule)
+            self.set_schedule(entry.schedule)
         else:
             from PySide6.QtCore import QTime
             self.kind.setCurrentIndex(self.kind.findData("daily"))
@@ -784,6 +779,18 @@ class _CronJobDialog(QDialog):
         self.time.timeChanged.connect(self._update)
         self._update()
         self._check_timer.start()
+
+    def set_schedule(self, expr: str) -> None:
+        """Show a cron schedule in the form (as "Custom" when no simple choice gives it)."""
+        from PySide6.QtCore import QTime
+        kind, p = cron.classify(expr)
+        self.kind.setCurrentIndex(self.kind.findData(kind))
+        self.every.setValue(p.get("every", 5))
+        self.minute.setValue(p.get("minute", 0))
+        self.time.setTime(QTime(p.get("hour", 0), p.get("minute", 0)))
+        self.weekday.setCurrentIndex(max(0, self.weekday.findData(p.get("weekday", 1))))
+        self.day.setValue(p.get("day", 1))
+        self.custom.setText(expr)
 
     # ---- the command part ----
     def _out_changed(self) -> None:
@@ -1095,7 +1102,7 @@ class _TimezoneDialog(QDialog):
 class _ComposeFileDialog(QDialog):
     """A project's compose files, one tab each; saved only after compose accepts the new version."""
 
-    def __init__(self, project: str, files: dict, parent=None):
+    def __init__(self, project: str, files: dict, parent=None, review=None):
         super().__init__(parent)
         self.setWindowTitle(f"Compose files: {project}")
         self.resize(820, 600)
@@ -1120,6 +1127,10 @@ class _ComposeFileDialog(QDialog):
         self.apply.setChecked(True)
         lay.addWidget(self.apply)
         bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Close)
+        if review:
+            btn = bb.addButton("Review with AI", QDialogButtonBox.ActionRole)
+            btn.setAutoDefault(False)
+            btn.clicked.connect(lambda _c=False: review(self))
         bb.accepted.connect(self._save)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
@@ -1135,8 +1146,9 @@ class _ComposeFileDialog(QDialog):
 
 
 class DashboardWindow(QWidget):
-    def __init__(self, pane, color: str = "", send_to_terminal=None, settings=None, parent=None):
+    def __init__(self, pane, color: str = "", send_to_terminal=None, settings=None, parent=None, store=None):
         super().__init__(parent, Qt.Window)
+        self.store = store
         self.settings = settings if settings is not None else {}
         self.pane = pane
         self.server = pane.server
@@ -1203,6 +1215,9 @@ class DashboardWindow(QWidget):
         head.addWidget(_btn("file", "Report…", self._make_report,
                             "Collect a Markdown report of this server (overview, services, updates, ports, accounts, "
                             "cron, firewall) to save or paste into a ticket"))
+        if self._ai_on():
+            head.addWidget(_btn("help", "Diagnose", self._diagnose,
+                                "What's wrong with this server? AI reads the report, processes and errors"))
         head.addWidget(_btn("refresh", "Refresh", lambda: self.refresh(force=True)))
         root.addLayout(head)
 
@@ -1427,7 +1442,10 @@ class DashboardWindow(QWidget):
         top.insertWidget(top.count() - 1, self.log_only)       # before the stretch: the second row is full
         lay.addLayout(_toolbar(self.log_find, self.log_around, self.log_count,
                                _btn("search", "Next error", self._next_log_error,
-                                    "Jump to the next line that looks like an error"), "stretch", self.log_views,
+                                    "Jump to the next line that looks like an error"),
+                               *([_btn("help", "Explain errors", self._explain_logs,
+                                       "Ask the AI model about the errors in the lines shown")] if self._ai_on() else []),
+                               "stretch", self.log_views,
                                _btn("plus", "Save view", self._save_log_view,
                                     "Remember this service, level, size and filter for this server"),
                                _btn("trash", "", self._delete_log_view, "Delete the selected saved view")))
@@ -1856,7 +1874,7 @@ class DashboardWindow(QWidget):
 
     def _show_alerts(self) -> None:
         from .alerts_ui import AlertsDialog
-        AlertsDialog(self, self.server.id).exec()
+        AlertsDialog(self, self.server.id, explain=self._explain_alert if self._ai_on() else None).exec()
 
     def _show_logs(self, text: str) -> None:
         bar = self.log_view.verticalScrollBar()
@@ -2278,6 +2296,7 @@ class DashboardWindow(QWidget):
                                     "systemd. Open the Services tab first so the server's init system is known.")
             return
         dlg = _NewServiceDialog(self)
+        self._ai_service(dlg)
         if dlg.exec() != QDialog.Accepted:
             return
         name, text, enable, start = dlg.values()
@@ -2820,7 +2839,8 @@ class DashboardWindow(QWidget):
         if p is None or not files:
             QMessageBox.warning(self, "Compose files", text.strip()[:800] or "Couldn't read the compose files.")
             return
-        dlg = _ComposeFileDialog(p.name, files, self)
+        dlg = _ComposeFileDialog(p.name, files, self,
+                                 review=self._review_compose if self._ai_on() else None)
         if dlg.exec() != QDialog.Accepted:
             return
         changed = dlg.changed()
@@ -2979,6 +2999,7 @@ class DashboardWindow(QWidget):
     def _tm_add(self) -> None:
         dlg = _CronJobDialog(None, self._cron_now, self._cron_tz, self, self._cron_run, "")
         dlg.setWindowTitle("New systemd timer")
+        self._ai_cron(dlg, timer=True)
         if dlg.exec() != QDialog.Accepted:
             return
         sched, _cronline, _enabled = dlg.values()
@@ -3142,7 +3163,8 @@ class DashboardWindow(QWidget):
         rows = self.sec_table.selectionModel().selectedRows()
         if rows and rows[0].row() < len(self._sec_findings):
             f = self._sec_findings[rows[0].row()]
-            _ViewDialog(f.title, f.text(), self).exec()
+            explain = (lambda dlg: self._explain(dlg, ai_prompts.explain_finding(f.text()))) if self._ai_on() else None
+            _ViewDialog(f.title, f.text(), self, explain=explain).exec()
 
     def _ct_details(self, key: str) -> None:
         st = self._ct[key]
@@ -3199,6 +3221,131 @@ class DashboardWindow(QWidget):
                              (self.upd_table, "Pending update"), (self.usr_table, "Account"),
                              (self.fw_table, "Firewall rule"), (self.tm_table, "Timer")):
             table.doubleClicked.connect(lambda _i, t=table, ti=title: self._row_details(t, ti))
+
+    # ---- AI: diagnose ----
+    def _diagnose(self) -> None:
+        from .ai_ui import FindingsWindow
+        runner, blocked = self._runner(), self._blocked()
+        if blocked:
+            QMessageBox.information(self, "Not sent", blocked)
+            return
+        if runner is None:
+            self.status.setText("Connect first: the server is read for this.")
+            return
+        win = FindingsWindow(self.settings, self.store, self)
+        win.setAttribute(Qt.WA_DeleteOnClose)
+        win.panel.goto.connect(self._goto)
+        win.show()
+        user = self.server.username
+        win.panel.start_gathering("What's wrong with this server?",
+                                  lambda r: ai_prompts.diagnose(collect.Context(r, user)), runner,
+                                  self._ai_names())
+
+    def _goto(self, tab: str, row: str) -> None:
+        """Open a tab and narrow it to the row a finding points at (kept when the data arrives later)."""
+        if tab not in TAB_KEYS:
+            return
+        self.tabs.setCurrentIndex(TAB_KEYS.index(tab))
+        box = {"services": "svc_filter", "processes": "ps_filter", "logs": "log_find", "ports": "port_filter",
+               "updates": "upd_filter"}.get(tab)
+        if box:
+            getattr(self, box).setText(row)
+        self.raise_()
+        self.activateWindow()
+
+    # ---- AI: fill a form from words ----
+    def _add_fill_bar(self, dlg, question, apply, placeholder: str) -> None:
+        """A words box at the top of a form dialog, when AI is on and this server may be asked about."""
+        if not self._ai_on() or self._blocked():
+            return
+        from .ai_ui import FillBar
+        bar = FillBar(self.settings, self.store, question, apply, placeholder, self._runner(), self._ai_names(), dlg)
+        layout = dlg.layout()
+        if isinstance(layout, QFormLayout):
+            layout.insertRow(0, bar)
+        else:
+            layout.insertWidget(0, bar)
+        dlg.fill_bar = bar
+        dlg.finished.connect(lambda _r: bar.stop())
+
+    def _ai_cron(self, dlg, timer: bool = False) -> None:
+        def apply(answer: str) -> str:
+            f = ai_prompts.parse_cron_form(answer)
+            dlg.set_schedule(f["schedule"])
+            if f["command"]:
+                dlg.command.setText(f["command"])
+            risk = ai_prompts.local_risk(dlg.command.text())
+            warn = {"destroys": "Careful: the command can destroy data. ",
+                    "changes": "The command changes something. "}.get(risk, "") if dlg.command.text() else ""
+            return warn + f["explanation"]
+        self._add_fill_bar(dlg, lambda words: ai_prompts.cron_form(words, dlg.command.text().strip(), timer), apply,
+                           "e.g. every weekday at 6:30 run /opt/backup.sh")
+
+    def _ai_service(self, dlg) -> None:
+        def apply(answer: str) -> str:
+            f = ai_prompts.parse_service_form(answer)
+            dlg.name.setText(f["name"])
+            dlg.desc.setText(f["description"])
+            dlg.command.setText(f["command"])
+            dlg.user.setText(f["user"])
+            dlg.workdir.setText(f["workdir"])
+            dlg.restart.setCurrentIndex(max(0, dlg.restart.findData(f["restart"])))
+            dlg.env.setPlainText("\n".join(f["env"]))
+            return f["explanation"]
+        self._add_fill_bar(dlg, ai_prompts.service_form, apply,
+                           "e.g. run the Node app in /srv/shop as user shop, restart it if it crashes")
+
+    def _ai_firewall(self, dlg, zones: list) -> None:
+        def apply(answer: str) -> str:
+            f = ai_prompts.parse_firewall_form(answer, self._fw.manager, zones)
+            dlg.kind.setCurrentIndex(max(0, dlg.kind.findData(f["kind"])))
+            if f["kind"] == "service":
+                dlg.service.setText(f["service"])
+            else:
+                dlg.port.setText(f["port"])
+                dlg.proto.setCurrentText(f["proto"])
+            if f["zone"]:
+                dlg.zone.setCurrentText(f["zone"])
+            return f["explanation"]
+        self._add_fill_bar(dlg, lambda words: ai_prompts.firewall_form(words, self._fw.manager, zones,
+                                                                       self._fw.default_zone), apply,
+                           "e.g. let web traffic in")
+
+    def _review_compose(self, dlg) -> None:
+        path = list(dlg.edits)[dlg.tabs.currentIndex()]
+        self._explain(dlg, ai_prompts.review_compose(path.rsplit("/", 1)[-1], dlg.edits[path].toPlainText()))
+
+    # ---- AI explanations ----
+    def _ai_on(self) -> bool:
+        return self.store is not None and ai.enabled(self.settings)
+
+    def _term(self):
+        return getattr(self.pane, "term", self.pane)        # a stand-in for the machine a shell went on to
+
+    def _ai_names(self) -> list:
+        return ai_prompts.known_names(self.store, getattr(self._term(), "ai_hops", set()))
+
+    def _blocked(self) -> str:
+        term = self._term()
+        return ai_prompts.block_reason(self.store, term.server, getattr(term, "ai_hops", set()))
+
+    def _explain(self, parent, question) -> None:
+        from .ai_ui import explain_in_window
+        explain_in_window(parent, self.settings, self.store, question, self._runner(), self._ai_names(),
+                          self._blocked())
+
+    def _explain_alert(self, parent, item: dict) -> None:
+        from .ai_ui import explain_alert
+        explain_alert(parent, self.settings, self.store, item, self._runner(), self._ai_names(), self._blocked())
+
+    def _explain_logs(self) -> None:
+        if not self._log_raw.strip():
+            self.status.setText("Load some log lines first.")
+            return
+        lines = self._log_raw.splitlines()
+        if self.log_find.text().strip() or self.log_only.currentData():      # what is on screen
+            lines = self.log_view.toPlainText().splitlines()
+        self._explain(self, ai_prompts.explain_logs(lines, self.log_unit.currentText().strip()))
 
     # ---- security ----
     def _build_security(self) -> None:
@@ -3481,6 +3628,7 @@ class DashboardWindow(QWidget):
     def _fw_add(self) -> None:
         zones = sorted({r.scope for r in self._fw.rules if r.scope} | ({self._fw.default_zone} - {""}))
         dlg = _FirewallRuleDialog(self._fw.manager, zones, self._fw.default_zone, self)
+        self._ai_firewall(dlg, zones)
         if dlg.exec() != QDialog.Accepted:
             return
         kind, value, proto, zone = dlg.values()
@@ -3725,6 +3873,7 @@ class DashboardWindow(QWidget):
 
     def _cron_add(self) -> None:
         dlg = _CronJobDialog(None, self._cron_now, self._cron_tz, self, self._cron_run, self._cron_note())
+        self._ai_cron(dlg)
         if dlg.exec() == QDialog.Accepted:
             sched, command, enabled = dlg.values()
             self._cron_replace(None, cron.format_job(sched, command, enabled), "Add scheduled job")
@@ -3734,6 +3883,7 @@ class DashboardWindow(QWidget):
         if not sel or self._cron_who == "@system":
             return
         dlg = _CronJobDialog(sel[1], self._cron_now, self._cron_tz, self, self._cron_run, self._cron_note())
+        self._ai_cron(dlg)
         if dlg.exec() == QDialog.Accepted:
             sched, command, enabled = dlg.values()
             self._cron_replace(sel[0], cron.format_job(sched, command, enabled), "Save scheduled job")

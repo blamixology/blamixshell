@@ -13,7 +13,8 @@ from .theme import C
 
 
 class AlertsDialog(_Base):
-    def __init__(self, parent=None, server: str = "", log: al.AlertLog | None = None):
+    def __init__(self, parent=None, server: str = "", log: al.AlertLog | None = None, explain=None):
+        """`explain(window, alert)`: ask AI what happened (None: AI is off)."""
         super().__init__(parent)
         self.log = log or al.shared()
         self.setWindowTitle("Alerts history")
@@ -42,6 +43,12 @@ class AlertsDialog(_Base):
         clear.clicked.connect(self._clear)
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
+        self.explain_btn = QPushButton("Explain")
+        self.explain_btn.setToolTip("Read the server's logs around the selected alert and ask AI what happened")
+        self.explain_btn.clicked.connect(lambda: self._explain_row(explain))
+        self.explain_btn.setVisible(explain is not None)
+        self.explain_btn.setAutoDefault(False)
+        bar.addWidget(self.explain_btn)
         bar.addWidget(clear)
         bar.addWidget(close)
         self.table = QTableWidget(0, 5)
@@ -55,7 +62,7 @@ class AlertsDialog(_Base):
         self.fill()
 
     def fill(self) -> None:
-        items = self.log.entries(self.server.currentData() or "")
+        items = self._items = self.log.entries(self.server.currentData() or "")
         now = self.log.clock()
         t = self.table
         t.setRowCount(len(items))
@@ -84,6 +91,13 @@ class AlertsDialog(_Base):
         ongoing = sum(1 for x in items if self.log.state(x) == "ongoing")
         self.count.setText(f"{len(items)} alert{'s' if len(items) != 1 else ''}"
                            + (f", {ongoing} ongoing" if ongoing else "") if items else "No alerts recorded.")
+
+    def _explain_row(self, explain) -> None:
+        i = self.table.currentRow()
+        if 0 <= i < len(self._items):
+            explain(self, self._items[i])
+        else:
+            self.count.setText("Select an alert first.")
 
     def _clear(self) -> None:
         sid = self.server.currentData() or ""

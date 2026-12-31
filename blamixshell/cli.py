@@ -679,11 +679,26 @@ def cmd_report(store: Store, a) -> int:
     --json: the same parts as JSON, with a short summary for scripts."""
     import json
     from . import collect, dashboard as dash
+    cfg = _ai_ready(store, a.target) if a.explain else None
     s, client, chain = _open_server(store, a.target, a.accept_new)
+    summary, failed = None, 0
     try:
-        md = collect.build_report(s.label, s.address, collect.Context(dash.Runner(client), s.username), a.json)
+        ctx = collect.Context(dash.Runner(client), s.username)
+        md = collect.build_report(s.label, s.address, ctx, a.json)
+        if cfg:
+            try:
+                summary = _report_summary(store, cfg, ctx, a.show)
+            except Exception as e:              # the report itself is still worth having
+                print(c("✖ ", "31") + f"No summary: {e}", file=sys.stderr)
+                failed = 1
     finally:
         _close_server(client, chain)
+    if summary and a.json:
+        md["explanation"] = {"model": summary.model, "text": summary.text.strip()}
+    elif summary:
+        head, sep, rest = md.partition("\n## ")
+        md = (f"{head}\n## Summary (written by AI, {summary.model}: check it against the data below)\n\n"
+              f"{summary.text.strip()}\n{sep}{rest}")
     if a.json:
         md = json.dumps(md, indent=2, ensure_ascii=False) + "\n"
     if a.output:
@@ -692,7 +707,53 @@ def cmd_report(store: Store, a) -> int:
         print(f"Report saved: {a.output}")
     else:
         print(md, end="")
-    return 0
+    return failed
+
+
+def _ai_ready(store: Store, target: str):
+    """The AI settings, checked before anything is connected to; exits when nothing may be sent."""
+    from . import ai, ai_prompts
+    from .settings import Settings
+    try:
+        cfg = ai.config_from(Settings(), store.ai_keys)
+        ai.check(cfg)
+    except ai.AIError as e:
+        die(str(e))
+    server = find_server(store, target) or adhoc_server(target)
+    if server and ai_prompts.block_reason(store, server):
+        die(ai_prompts.block_reason(store, server))
+    return cfg
+
+
+def _ai_send(cfg, question, context, names, show: bool):
+    """Ask, after showing what is sent (always with --show; the first time it must be accepted)."""
+    from . import ai, ai_prompts
+    from .settings import Settings
+    settings = Settings()
+    request = ai.prepare(cfg, ai_prompts.system_prompt(context, question.answer), question.user,
+                         [*names, *question.names])
+    seen = ai.seen_key(question.kind, cfg)
+    new = seen not in settings.get("ai_seen", [])
+    if show or new:
+        _show_request(cfg, request)
+    if new:
+        if not sys.stdin.isatty():
+            raise ai.AIError("Run this once in a terminal to check and accept what is sent.")
+        if not _yes("Send it?"):
+            raise ai.AIError("Not sent.")
+        settings["ai_seen"] = [*settings.get("ai_seen", []), seen]
+        settings.save()
+    return ai.ask(cfg, request)
+
+
+def _report_summary(store: Store, cfg, ctx, show: bool):
+    from . import ai_prompts
+    question = ai_prompts.report_summary(ctx)
+    try:
+        context = ai_prompts.server_context(ctx.runner)
+    except Exception:
+        context = None
+    return _ai_send(cfg, question, context, ai_prompts.known_names(store), show)
 
 
 def cmd_status(store: Store, a) -> int:
@@ -803,6 +864,71 @@ def cmd_exec(store: Store, a) -> int:
             clog.add(s, command, "exec")
     return run_many(store, servers, command, accept_new=a.accept_new, parallel=a.parallel,
                     timeout=a.timeout)
+
+
+def cmd_ask(store: Store, a) -> int:
+    """A command from words. The command alone goes to stdout, everything else to stderr; --run asks first."""
+    from . import ai, ai_prompts, dashboard as dash
+    words = " ".join(a.words).strip()
+    if not words:
+        die('Say what you want: blamixshell ask <server> "show the 10 biggest files under /var"')
+    if a.run and not sys.stdin.isatty():
+        die("--run asks before running, so it needs a terminal.")
+    cfg = _ai_ready(store, a.target)
+    s, client, chain = _open_server(store, a.target, a.accept_new)
+    try:
+        try:
+            context = ai_prompts.server_context(dash.Runner(client))
+        except Exception:
+            context = None
+        try:
+            answer = _ai_send(cfg, ai_prompts.ask_command(words), context, ai_prompts.known_names(store), a.show)
+        except ai.AIError as e:
+            die(str(e))
+        found = ai_prompts.parse_proposal(answer.text)
+        if found is None:
+            die("The answer isn't a command in the expected form:\n" + ai_prompts.visible(answer.text))
+        if not found.command:
+            die(found.explanation or "No command for that.")
+        print(ai_prompts.visible(found.command), flush=True)
+        color = {"reads": "32", "changes": "33", "destroys": "31"}[found.risk]
+        print(c(f"● {found.risk}", color) + f"  {found.explanation}", file=sys.stderr)
+        if not a.run:
+            return 0
+        if not found.insertable:
+            die("It has more than one line: check it and run it yourself.")
+        # anything that destroys needs the whole word; there is no flag to skip the question
+        if found.risk == "destroys":
+            if input(f"This can destroy data on {s.label}. Type yes to run it: ").strip().lower() != "yes":
+                return 1
+        elif not _yes(f"Run it on {s.label}?"):
+            return 1
+        st = _log_settings()
+        if st.get("command_log") or s.log_commands:
+            from .session_log import CommandLog, log_root
+            CommandLog(log_root(st)).add(s, found.command, "ai")
+        _in, out, errs = exec_command(client, found.command, agent_forward=s.agent_forward, timeout=None)
+        errors = threading.Thread(target=lambda: [sys.stderr.write(x) for x in iter(errs.readline, "")], daemon=True)
+        errors.start()
+        for line in iter(out.readline, ""):
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        errors.join()
+        return out.channel.recv_exit_status()
+    finally:
+        _close_server(client, chain)
+
+
+def _yes(question: str) -> bool:
+    print(f"{question} [y/N] ", end="", file=sys.stderr, flush=True)
+    return input().strip().lower() in ("y", "yes")
+
+
+def _show_request(cfg, request) -> None:
+    from . import ai
+    print(c(f"To {ai.PROVIDERS[cfg.provider].label}, model {cfg.model}, at {ai.origin(cfg.endpoint)}:", "1"),
+          file=sys.stderr)
+    print(f"--- instructions ---\n{request.system}\n--- your question ---\n{request.user}\n---", file=sys.stderr)
 
 
 def cmd_import(store: Store, a) -> int:
@@ -1004,6 +1130,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("-t", "--timeout", type=float, default=None, help="per-command timeout in seconds")
     sp.add_argument("--accept-new", action="store_true", help="trust unknown host keys (never changed ones)")
     sp.add_argument("-A", dest="agent", action="store_true", help="forward your SSH agent (like ssh -A)")
+    sp = sub.add_parser("ask", help="AI: a command for a server from your words (set up in the desktop app)")
+    sp.add_argument("target", help="server name, search words or user@host")
+    sp.add_argument("words", nargs="+", help="what the command should do")
+    sp.add_argument("--run", action="store_true", help="run it on the server, after asking")
+    sp.add_argument("--show", action="store_true", help="print what is sent to the model")
+    sp.add_argument("--accept-new", action="store_true", help="trust unknown host keys (never changed ones)")
+    sp = sub.add_parser("mcp", help="AI: let an assistant (Claude Code, Claude Desktop, …) look at your servers")
+    sp.add_argument("--allow-run", action="store_true",
+                    help="let it ask to run commands: each one is confirmed in a BlamixShell window")
     sp = sub.add_parser("aws", help="AWS: SSO sign-in, list or import SSM-managed instances")
     sp.add_argument("action", choices=["login", "instances", "import"])
     sp.add_argument("--profile", help="AWS CLI profile (default: AWS_PROFILE / default)")
@@ -1032,6 +1167,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("target")
     sp.add_argument("-o", "--output", help="write to this file instead of the screen")
     sp.add_argument("--json", action="store_true", help="JSON instead of Markdown (with a short summary), for scripts")
+    sp.add_argument("--explain", action="store_true", help="AI: a short written summary at the top")
+    sp.add_argument("--show", action="store_true", help="with --explain: print what is sent to the model")
     sp.add_argument("--accept-new", action="store_true", help="trust an unknown host key (never a changed one)")
     sp = sub.add_parser("add", help="add a server")
     for f in ("name", "host", "user", "auth", "key", "group", "tags", "jump"):
@@ -1065,7 +1202,7 @@ HANDLERS = {"ls": cmd_ls, "list": cmd_ls, "connect": cmd_connect, "c": cmd_conne
             "tunnel": cmd_tunnel, "t": cmd_tunnel, "fwd": cmd_tunnel,
             "status": cmd_status, "st": cmd_status, "dash": cmd_dash, "show": cmd_show, "report": cmd_report,
             "exec": cmd_exec, "x": cmd_exec, "add": cmd_add, "rm": cmd_rm, "remove": cmd_rm,
-            "import": cmd_import, "passwd": cmd_passwd, "aws": cmd_aws}
+            "import": cmd_import, "passwd": cmd_passwd, "aws": cmd_aws, "ask": cmd_ask}
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1091,6 +1228,9 @@ def main(argv: list[str] | None = None) -> None:
             return
         if a.cmd == "update":
             sys.exit(cmd_update(a))
+        if a.cmd == "mcp":
+            from . import mcp_server
+            sys.exit(mcp_server.main(a.allow_run))
         if a.cmd == "selftest":
             sys.exit(cmd_selftest())
         if a.cmd == "aws" and a.action != "import":

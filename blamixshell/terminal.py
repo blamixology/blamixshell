@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+from difflib import SequenceMatcher
 
 from PySide6.QtCore import QFile, QIODevice, QObject, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication
@@ -13,6 +14,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu,
                                QMessageBox, QToolButton, QVBoxLayout, QWidget)
 
+from . import ai
 from .models import Server
 from .paths import assets_dir
 from .ssh_session import ShellSession, make_session
@@ -155,6 +157,7 @@ class TerminalPane(QWidget):
     dashboard_requested = Signal(object)
     context_requested = Signal(object)
     hop_changed = Signal(object)            # the shell went on to another machine with ssh (or came back)
+    explain_requested = Signal(object, str)   # pane, "" = the selection, else a command to explain
     _relay_checked = Signal(object, object, str)   # (relay, works, why not), from the checking thread
 
     def __init__(self, server: Server, resolve, settings, parent=None, tint: str = ""):
@@ -177,6 +180,8 @@ class TerminalPane(QWidget):
         self.relay_error = ""
         self._relay_checked.connect(self._on_relay_checked)
         self.remote_title = ""
+        self.ai_hops: set[str] = set()   # machines this scrollback went on to (their AI opt-out applies)
+        self.ai_proposed = ""            # a command from the AI waiting at the prompt, to mark in the log
         self.deferred = False            # restored from the last session, not connected yet
         self.recorder = None             # session_log.Recorder while recording
         self._command_log = None         # session_log.CommandLog when commands are logged
@@ -215,6 +220,9 @@ class TerminalPane(QWidget):
         h.addWidget(self.rec_lbl)
         self.btn_rec = self._tbtn("record", "Record this session to a file", self.toggle_recording)
         h.addWidget(self.btn_rec)
+        self.btn_ai = self._tbtn("help", kb("Explain the selected output (Ctrl+Shift+X)"),
+                                 lambda: self.explain_requested.emit(self, ""))
+        h.addWidget(self.btn_ai)
         self.btn_dash = self._tbtn("gauge", kb("Server dashboard (Ctrl+Shift+I)"),
                                    lambda: self.dashboard_requested.emit(self))
         h.addWidget(self.btn_dash)
@@ -272,6 +280,7 @@ class TerminalPane(QWidget):
         self.btn_reconnect.setVisible(self.state in ("disconnected", "failed"))
         self.btn_dash.setVisible(self.state == "connected" and self.server.uses_ssh)
         self.btn_rec.setVisible(self.state == "connected" or self.recorder is not None)
+        self.btn_ai.setVisible(ai.enabled(self.settings) and self.state in ("connected", "disconnected"))
         self._tick()
 
     def _tick(self) -> None:
@@ -341,6 +350,15 @@ class TerminalPane(QWidget):
     def send_text(self, text: str) -> None:
         self.view.bridge.pasteText.emit(text)
 
+    def insert_proposal(self, command: str) -> None:
+        """Type a proposed command at the prompt. It has no line break, so nothing runs."""
+        from .ai_prompts import insertable
+        if self.state != "connected" or not insertable(command):
+            return
+        self.ai_proposed = command
+        self.send_text(command)
+        self.focus_terminal()
+
     def paste(self) -> None:
         text = QGuiApplication.clipboard().text()
         if not text:
@@ -348,12 +366,22 @@ class TerminalPane(QWidget):
         lines = text.rstrip("\n").count("\n") + 1
         if lines > 1 and self.settings.get("confirm_multiline_paste", True):
             preview = "\n".join(text.splitlines()[:8])
-            if QMessageBox.question(
-                    self, "Paste multiple lines?",
-                    f"You're about to paste {lines} lines into {self.server.label}:\n\n{preview}"
-                    f"{chr(10) + '…' if lines > 8 else ''}") != QMessageBox.Yes:
+            box = QMessageBox(QMessageBox.Question, "Paste multiple lines?",
+                              f"You're about to paste {lines} lines into {self.server.label}:\n\n{preview}"
+                              f"{chr(10) + '…' if lines > 8 else ''}", QMessageBox.Yes | QMessageBox.No, self)
+            box.setTextFormat(Qt.PlainText)
+            explain = box.addButton("Explain first", QMessageBox.ActionRole) if ai.enabled(self.settings) else None
+            answer = box.exec()
+            if explain is not None and box.clickedButton() is explain:
+                self.explain_requested.emit(self, text)
+                return
+            if answer != QMessageBox.Yes:
                 return
         self.view.bridge.pasteText.emit(text)
+
+    def with_selection(self, fn) -> None:
+        """Call `fn(text)` with what is selected in the terminal ("" if nothing)."""
+        self.view.page().runJavaScript("term.getSelection()", 0, lambda text: fn(str(text or "")))
 
     def focus_terminal(self) -> None:
         self.view.setFocus()
@@ -572,11 +600,17 @@ class TerminalPane(QWidget):
         from .session_log import command_from_line, split_prompt
         prompt, typed = split_prompt(line)
         if self.hops.update(prompt, typed):
+            self.ai_hops.update(n for h in self.hops.chain for n in (h.host, h.seen_as) if n)
             self._follow_hop()
             self.hop_changed.emit(self)
         got = command_from_line(line)
         if got:
-            self.log_command(got[1], "terminal", got[0])
+            source = "terminal"
+            if self.ai_proposed:                 # the first command after an insert, edited or not
+                if SequenceMatcher(None, got[1], self.ai_proposed).ratio() > 0.6:
+                    source = "ai"
+                self.ai_proposed = ""
+            self.log_command(got[1], source, got[0])
             if self._suggest_on():
                 from . import cmd_history
                 if cmd_history.shared().add(self.server.id, got[1]):

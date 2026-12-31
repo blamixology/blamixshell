@@ -30,7 +30,7 @@
 let opts = __OPTS__;
 const isMac = /Mac/.test(navigator.platform || navigator.userAgent);
 let term, fit, search, bridge;
-const ctrlShiftKeys = new Set(["KeyC","KeyV","KeyD","KeyE","KeyW","KeyT","KeyP","KeyF","KeyB","KeyK","KeyR","KeyS","KeyN","KeyL","KeyI","KeyO","KeyH","Digit1","Digit2","Digit3","Digit4","Digit5","Digit6","Digit7","Digit8","Digit9"]);
+const ctrlShiftKeys = new Set(["KeyC","KeyV","KeyD","KeyE","KeyW","KeyT","KeyP","KeyF","KeyB","KeyK","KeyR","KeyS","KeyN","KeyL","KeyI","KeyO","KeyH","KeyX","KeyA","Digit1","Digit2","Digit3","Digit4","Digit5","Digit6","Digit7","Digit8","Digit9"]);
 
 function b64ToBytes(s) {
   const bin = atob(s); const u = new Uint8Array(bin.length);
@@ -84,7 +84,7 @@ function init() {
       if (code === "KeyV") { if (bridge) bridge.requestPaste(); return false; }
       if (code === "KeyF") { openFind(); return false; }
       if (code === "KeyK") { term.clear(); return false; }
-      if (code === "KeyA") { term.selectAll(); return false; }
+      if (code === "KeyA" && !ev.shiftKey) { term.selectAll(); return false; }
       if (code === "Equal" || code === "Minus" || code === "Digit0") {
         if (bridge) bridge.shortcut(code === "Equal" ? "zoom+" : code === "Minus" ? "zoom-" : "zoom0"); return false;
       }
@@ -129,7 +129,7 @@ function init() {
   document.getElementById("t").addEventListener("contextmenu", ev => {
     ev.preventDefault();
     if (!bridge) return;
-    if (opts.rightClickPaste) bridge.requestPaste(); else bridge.contextMenu();
+    if (opts.rightClickPaste && !ev.shiftKey) bridge.requestPaste(); else bridge.contextMenu();
   });
 
   new ResizeObserver(() => doFit()).observe(document.getElementById("t"));

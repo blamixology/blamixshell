@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QGridLayout, 
                                QSplitter, QStackedWidget, QTabBar, QTabWidget, QToolButton, QVBoxLayout,
                                QWidget)
 
-from . import __version__, importers
+from . import __version__, ai, ai_prompts, importers
 from .dialogs import (CommandPalette, ServerDialog, SettingsDialog, SnippetsDialog, UnlockDialog,
                       UpdateDialog)
 from .models import Server, Store
@@ -377,6 +377,7 @@ class MainWindow(QMainWindow):
         self.sftp.status_message.connect(lambda m: self.statusBar().showMessage(m, 6000))
         self.sftp.open_hop.connect(self.open_hop)
         root.addWidget(self.sftp)
+        self.ai_panel = None            # the AI answer panel, made when first asked (see explain)
         root.setStretchFactor(0, 0)
         root.setStretchFactor(1, 1)
         root.setStretchFactor(2, 0)
@@ -498,11 +499,13 @@ class MainWindow(QMainWindow):
 
     def _install_shortcuts(self) -> None:
         mapping = {"P": "p", "T": "t", "W": "w", "D": "d", "E": "e", "B": "b", "S": "s",
-                   "N": "n", "R": "r", "V": "v", "L": "l", "I": "i", "O": "o", "H": "h"}
+                   "N": "n", "R": "r", "V": "v", "L": "l", "I": "i", "O": "o", "H": "h", "X": "x", "A": "a"}
         # On macOS Qt's "Ctrl" is the Cmd key: Cmd+P, Cmd+D … (Cmd+Shift+… works too)
         prefixes = ["Ctrl+Shift+", "Ctrl+"] if IS_MAC else ["Ctrl+Shift+"]
         for prefix in prefixes:
             for key, name in mapping.items():
+                if key in ("X", "A") and prefix == "Ctrl+":
+                    continue                            # Cmd+X / Cmd+A keep their text meaning
                 sc = QShortcut(QKeySequence(f"{prefix}{key}"), self)
                 sc.setContext(Qt.WindowShortcut)
                 sc.activated.connect(lambda n=name: self.handle_shortcut(f"ctrl+shift+{n}"))
@@ -532,6 +535,8 @@ class MainWindow(QMainWindow):
             "ctrl+shift+b": lambda: (self.btn_bcast.toggle(), self.toggle_broadcast()),
             "ctrl+shift+s": lambda: (self.btn_sftp.toggle(), self.toggle_sftp()),
             "ctrl+shift+i": lambda: self.open_dashboard(),
+            "ctrl+shift+x": lambda: pane and self.explain(pane),
+            "ctrl+shift+a": lambda: self.ask_command(),
             "ctrl+shift+n": self.new_server,
             "ctrl+shift+r": lambda: pane and pane.reconnect(),
             "ctrl+shift+v": lambda: pane and pane.paste(),
@@ -764,6 +769,7 @@ class MainWindow(QMainWindow):
         pane.state_changed.connect(self._on_pane_state)
         pane.dashboard_requested.connect(self.open_dashboard)
         pane.context_requested.connect(self._terminal_menu)
+        pane.explain_requested.connect(self.explain)
         pane.hop_changed.connect(lambda _p: (self._sync_sftp(), self._health_kick()))
         if touch and server.id in self.store.servers:
             self.store.touch(server.id)
@@ -1058,9 +1064,120 @@ class MainWindow(QMainWindow):
         menu.addAction(icon("copy"), "Paste", pane.paste)
         menu.addAction(icon("terminal"), "Clear terminal", lambda: pane.view.bridge.command.emit("clear"))
         menu.addAction(icon("search"), "Find in terminal", lambda: pane.view.bridge.command.emit("find"))
+        if ai.enabled(self.settings):
+            menu.addSeparator()
+            menu.addAction(icon("help"), "Ask for a command…", lambda: self.ask_command(pane))
+            menu.addAction(icon("help"), "Session notes…", self.session_notes)
+            menu.addAction(icon("help"), "Explain the selected output", lambda: self.explain(pane))
+            menu.addAction(icon("help"), "Explain a command…", lambda: self.explain_command(pane))
         menu.addSeparator()
         self._focus_action(menu)
         menu.exec(QCursor.pos())
+
+    # ================================================================ AI
+    def explain(self, pane, command: str = "") -> None:
+        """Explain a command, or with none, what is selected in the terminal."""
+        if not ai.enabled(self.settings):
+            self.statusBar().showMessage("AI is off: choose a provider in Settings → AI.", 6000)
+            return
+        if command:
+            self._ask_about(pane, ai_prompts.explain_command(command))
+            return
+
+        def got(text: str) -> None:
+            if text.strip():
+                self._ask_about(pane, ai_prompts.explain_selection(text))
+            else:
+                self.statusBar().showMessage("Select some output in the terminal first.", 5000)
+        pane.with_selection(got)
+
+    def explain_command(self, pane=None) -> None:
+        pane = pane or self.active_pane()
+        text, ok = QInputDialog.getMultiLineText(self, "Explain a command",
+                                                 "Command (or a line from the command log):")
+        if not ok or not text.strip():
+            return
+        if pane is None:
+            from .ai_ui import explain_in_window
+            explain_in_window(self, self.settings, self.store, ai_prompts.explain_command(text),
+                              names=ai_prompts.known_names(self.store))
+        else:
+            self._ask_about(pane, ai_prompts.explain_command(text))
+
+    def session_notes(self) -> None:
+        """Ticket notes, runbooks and snippets from recordings and the command log."""
+        if not ai.enabled(self.settings):
+            self.statusBar().showMessage("AI is off: choose a provider in Settings → AI.", 6000)
+            return
+        from .ai_ui import SessionNotesDialog
+        SessionNotesDialog(self.settings, self.store, self).exec()
+
+    def ask_command(self, pane=None) -> None:
+        """Words to a command, for the server of a terminal."""
+        if not ai.enabled(self.settings):
+            self.statusBar().showMessage("AI is off: choose a provider in Settings → AI.", 6000)
+            return
+        pane = pane or self.active_pane()
+        visited = pane.ai_hops if pane else set()
+        if pane is not None:
+            blocked = ai_prompts.block_reason(self.store, pane.server, visited)
+            if blocked:
+                QMessageBox.information(self, "Not sent", blocked)
+                return
+        from .ai_ui import AskWindow
+        win = AskWindow(self.settings, self.store, self,
+                        runner_for=(lambda: self._ai_runner(pane)) if pane else None,
+                        names=ai_prompts.known_names(self.store, visited),
+                        can_insert=pane is not None and pane.state == "connected",
+                        about=pane.server.label if pane else "")
+        win.setAttribute(Qt.WA_DeleteOnClose)
+
+        def insert(command: str) -> None:
+            win.close()
+            try:
+                self._type_into_prompt(pane, command)
+            except RuntimeError:                    # the terminal was closed meanwhile
+                self.statusBar().showMessage("That terminal is closed.", 5000)
+        win.panel.insert.connect(insert)
+        win.show()
+
+    def _type_into_prompt(self, pane, command: str) -> None:
+        for i in range(self.tabs.count()):
+            if pane in self.tabs.widget(i).panes():
+                self.tabs.setCurrentIndex(i)
+                self.tabs.widget(i).set_active(pane)
+        pane.insert_proposal(command)
+
+    def _ai_runner(self, pane):
+        """To describe the machine a terminal's shell is on; None when it went on somewhere we can't reach."""
+        try:
+            session = pane.files_session
+            if pane.state != "connected" or not getattr(session, "client", None) \
+                    or (pane.hops.chain and session is not pane.relay):
+                return None
+        except RuntimeError:
+            return None
+        from .dashboard import Runner
+        return Runner(session.client)
+
+    def _ask_about(self, pane, question) -> None:
+        """Ask about a terminal, in the panel beside it."""
+        blocked = ai_prompts.block_reason(self.store, pane.server, pane.ai_hops)
+        if blocked:
+            QMessageBox.information(self, "Not sent", blocked)
+            return
+        if self.ai_panel is None:
+            from .ai_ui import AnswerPanel
+            self.ai_panel = AnswerPanel(self.settings, self.store)
+            self.ai_panel.closed.connect(self.ai_panel.hide)
+            self.root_split.addWidget(self.ai_panel)
+        if not self.ai_panel.isVisible():
+            self.ai_panel.show()
+            sizes = self.root_split.sizes()
+            width = min(440, max(320, self.width() // 3))
+            sizes[1], sizes[-1] = max(300, sizes[1] - width), width
+            self.root_split.setSizes(sizes)
+        self.ai_panel.start(question, self._ai_runner(pane), ai_prompts.known_names(self.store, pane.ai_hops))
 
     # ================================================================ palette
     def open_palette(self) -> None:
@@ -1071,6 +1188,11 @@ class MainWindow(QMainWindow):
                             lambda sid=s.id: self.connect_server(sid), "server"))
         acts = [
             ("New server…", "Ctrl+Shift+N", self.new_server, "plus"),
+            *([("Session notes: summarize, or make snippets…", "", self.session_notes, "help"),
+               ("Ask for a command…", "Ctrl+Shift+A", self.ask_command, "help"),
+               ("Explain the selected output", "Ctrl+Shift+X",
+                lambda: self.active_pane() and self.explain(self.active_pane()), "help"),
+               ("Explain a command…", "", self.explain_command, "help")] if ai.enabled(self.settings) else []),
             ("Split right", "Ctrl+Shift+D", lambda: self.split(Qt.Horizontal), "split-h"),
             ("Split down", "Ctrl+Shift+E", lambda: self.split(Qt.Vertical), "split-v"),
             ("Split right with another server…", "", lambda: self.split_with("right"), "split-h"),
@@ -1238,6 +1360,14 @@ class MainWindow(QMainWindow):
                                  lambda c=col: self._set_group_color(key, c))
                 a.setCheckable(True)
                 a.setChecked(self.store.group_colors.get(key, "") == col)
+            if ai.allowed():
+                parent = key.rsplit("/", 1)[0] if "/" in key else ""
+                inherited = self.store.group_ai_blocked(parent)
+                a = m.addAction("Never send to AI" + (" (set by a parent group)" if inherited else ""))
+                a.setCheckable(True)
+                a.setChecked(inherited or key in self.store.group_ai_off)
+                a.setEnabled(not inherited)
+                a.toggled.connect(lambda on: self.store.set_group_ai_off(key, on))
             m.addSeparator()
             m.addAction(icon("trash", C["danger"]), "Delete group", lambda: self.delete_group(key))
         else:
@@ -1348,7 +1478,7 @@ class MainWindow(QMainWindow):
         t.active.focus_terminal()
 
     def manage_snippets(self) -> None:
-        SnippetsDialog(self.store, self).exec()
+        SnippetsDialog(self.store, self, self.settings).exec()
 
     # ================================================================ updates
     def check_updates(self, manual: bool = False) -> None:
@@ -1594,7 +1724,19 @@ class MainWindow(QMainWindow):
         if not server:
             pane = self.active_pane()
             server = pane.server.id if pane else ""
-        AlertsDialog(self, server).exec()
+        explain = self._explain_alert if ai.enabled(self.settings) else None
+        AlertsDialog(self, server, explain=explain).exec()
+
+    def _explain_alert(self, parent, item: dict) -> None:
+        """Needs a terminal that is connected to the alert's server (and hasn't gone on elsewhere)."""
+        from .ai_ui import explain_alert
+        pane = next((p for i in range(self.tabs.count()) for p in self.tabs.widget(i).panes()
+                     if p.server.id == item.get("server") and p.state == "connected" and not p.hops.chain), None)
+        saved = self.store.servers.get(item.get("server"))
+        server = pane.server if pane else saved
+        blocked = ai_prompts.block_reason(self.store, server, pane.ai_hops if pane else ()) if server else ""
+        explain_alert(parent, self.settings, self.store, item, self._ai_runner(pane) if pane else None,
+                      ai_prompts.known_names(self.store), blocked)
 
     def show_about(self) -> None:
         from .dialogs import AboutDialog
@@ -1620,7 +1762,7 @@ class MainWindow(QMainWindow):
         if win is None:
             color = self.store.color_for(self.store.servers.get(pane.server.id, pane.server))
             win = DashboardWindow(pane, color=color, send_to_terminal=lambda text, p=term: self._type_into(p, text),
-                                  settings=self.settings, parent=self)
+                                  settings=self.settings, parent=self, store=self.store)
             win.destroyed.connect(lambda _o=None, k=id(pane): wins.pop(k, None))
             wins[id(pane)] = win
         win.show()

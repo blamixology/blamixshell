@@ -16,7 +16,7 @@ from .models import COLORS, Server, Snippet, Store, Tunnel
 from .platform_ui import MONO_DEFAULT
 from .settings import TERMINAL_THEMES, Settings
 from .ssh_core import test_connection
-from . import theme
+from . import ai, theme
 from .theme import C, icon, style_window
 
 
@@ -616,6 +616,12 @@ class ServerDialog(_Base):
         f3.addRow("", self.record_all)
         f3.addRow("", QLabel("Logs are plain files in the logs folder (Settings → Logging). Recordings hold "
                              "everything the terminal shows.", objectName="Hint", wordWrap=True))
+        self.ai_off = QCheckBox("Never send anything from this server to an AI model")
+        self.ai_off.setChecked(s.ai_off)
+        if ai.allowed():
+            f3.addRow("AI", self.ai_off)
+            if store.group_ai_blocked(s.group):
+                f3.addRow("", QLabel("Its group already opts out.", objectName="Hint"))
         self.tunnel_editor = TunnelEditor(s.tunnels)
         tabs.addTab(self.tunnel_editor, "Tunnels" + (f" ({len(s.tunnels)})" if s.tunnels else ""))
         tabs.addTab(w3, "Advanced")
@@ -745,6 +751,7 @@ class ServerDialog(_Base):
         s.startup_cmd = self.startup.text()
         s.log_commands = self.log_cmds.isChecked()
         s.record_sessions = self.record_all.isChecked()
+        s.ai_off = self.ai_off.isChecked()
         s.tunnels = self.tunnel_editor.tunnels()
         s.connection = self.via.currentData()
         p = self.aws_profile.currentText().strip()
@@ -1097,6 +1104,12 @@ class SettingsDialog(_Base):
         self._refresh_vault_label()
 
         lv.addStretch(1)
+        # ---- AI (left out when an administrator locked it off)
+        self.ai_page = None
+        if ai.allowed():
+            from .ai_ui import AISettings
+            self.ai_page = AISettings(settings, store)
+            page("AI").addWidget(self.ai_page)
         bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Save).setObjectName("Primary")
         bb.accepted.connect(self._save)
@@ -1156,6 +1169,8 @@ class SettingsDialog(_Base):
         s["restore_tabs"] = self.restore.isChecked()
         if not s["restore_tabs"]:
             s["last_session"] = {}
+        if self.ai_page:
+            self.ai_page.save()
         s.save()
         self.accept()
 
@@ -1382,9 +1397,10 @@ class SettingsDialog(_Base):
 
 # ======================================================================= snippets
 class SnippetsDialog(_Base):
-    def __init__(self, store: Store, parent=None):
+    def __init__(self, store: Store, parent=None, settings=None):
         super().__init__(parent)
         self.store = store
+        self.settings = settings if settings is not None else {}
         self.setWindowTitle("Snippets")
         self.resize(640, 420)
         lay = QHBoxLayout(self)
@@ -1415,7 +1431,15 @@ class SnippetsDialog(_Base):
         right.addWidget(hint)
         done = QPushButton("Done", objectName="Primary")
         done.clicked.connect(self.accept)
-        right.addWidget(done, 0, Qt.AlignRight)
+        buttons = QHBoxLayout()
+        if ai.enabled(self.settings):
+            explain = QPushButton(icon("help"), " Explain")
+            explain.setAutoDefault(False)
+            explain.clicked.connect(self._explain)
+            buttons.addWidget(explain)
+        buttons.addStretch(1)
+        buttons.addWidget(done)
+        right.addLayout(buttons)
         lay.addLayout(right, 3)
         self.list.currentRowChanged.connect(self._load)
         self.name.textEdited.connect(self._store)
@@ -1446,6 +1470,14 @@ class SnippetsDialog(_Base):
             sn.name = self.name.text()
             sn.command = self.cmd.toPlainText()
             self.list.item(row).setText(sn.name or "(unnamed)")
+
+    def _explain(self) -> None:
+        command = self.cmd.toPlainText().strip()
+        if command:
+            from .ai_prompts import explain_command, known_names
+            from .ai_ui import explain_in_window
+            explain_in_window(self, self.settings, self.store, explain_command(command),
+                              names=known_names(self.store))
 
     def _add(self) -> None:
         self.store.snippets.append(Snippet("New snippet", ""))

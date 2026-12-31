@@ -247,7 +247,7 @@ def _policy_files() -> list[Path]:
     return files
 
 
-def _registry_policy() -> str | None:
+def _registry_policy(name: str = "UpdateCheck") -> str | None:
     if sys.platform != "win32":
         return None
     import winreg
@@ -258,14 +258,14 @@ def _registry_policy() -> str | None:
     for root, key in places:
         try:
             with winreg.OpenKey(root, key) as k:
-                value, _type = winreg.QueryValueEx(k, "UpdateCheck")
+                value, _type = winreg.QueryValueEx(k, name)
                 return str(value)
         except OSError:
             continue
     return None
 
 
-def _ini_policy() -> str | None:
+def _ini_policy(option: str = "update_check") -> str | None:
     import configparser
     for f in _policy_files():
         if f.is_file():
@@ -274,8 +274,8 @@ def _ini_policy() -> str | None:
                 cp.read(f, encoding="utf-8")
             except configparser.Error:
                 continue
-            if cp.has_option("policy", "update_check"):
-                return cp.get("policy", "update_check")
+            if cp.has_option("policy", option):
+                return cp.get("policy", option)
     return None
 
 
