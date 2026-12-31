@@ -1,4 +1,4 @@
-"""The AI core: one `ask()` for three kinds of provider, streaming, over the standard library.
+"""The AI core: one `ask()` for every kind of provider, streaming, over the standard library.
 
 Off until a provider is chosen in Settings, and an administrator can lock it off (`AI=0`).
 Everything sent goes through redact.py first. Qt-free, so the desktop app, TUI and CLI share it.
@@ -39,7 +39,12 @@ PROVIDERS: dict[str, Provider] = {
     "anthropic": Provider("Claude (Anthropic)", "https://api.anthropic.com", "claude-opus-5-6", True),
     "openai": Provider("OpenAI-compatible (OpenAI, LM Studio, vLLM…)", "https://api.openai.com/v1", "", False),
     "ollama": Provider("Ollama (local)", "http://localhost:11434", "", False),
+    "manual": Provider("Copy and paste (any AI chat, no key)", "", "", False),
 }
+
+# For "manual": shows the prompt and returns the reply the user pasted (None = gave up). Set by the desktop
+# app; blocks, and is called from the worker thread like any request.
+manual_bridge = None
 
 # Claude models that take an effort setting and can hand a declined request to another model
 _CURRENT_CLAUDE = ("claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-6", "claude-opus-5-5",
@@ -168,6 +173,11 @@ def check(cfg: Config) -> None:
     p = PROVIDERS.get(cfg.provider)
     if not p:
         raise AIError("AI is off. Choose a provider in Settings → AI.")
+    if cfg.provider == "manual":
+        if manual_bridge is None:
+            raise AIError("Copy and paste works in the desktop app only, for now. Choose another provider in "
+                          "Settings → AI.")
+        return
     if not cfg.model:
         raise AIError("Enter a model name in Settings → AI.")
     u = urlsplit(cfg.endpoint)
@@ -208,6 +218,8 @@ def ask(cfg: Config, request: Prepared, on_text=None, cancel: Cancel | None = No
     cancel = cancel or Cancel()
     if cancel.cancelled:
         raise Cancelled()
+    if cfg.provider == "manual":
+        return _ask_by_hand(request, on_text, cancel)
     url, headers, body = _request(cfg, request, max_tokens, effort)
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
                                  headers={"Content-Type": "application/json",
@@ -248,6 +260,19 @@ def ask(cfg: Config, request: Prepared, on_text=None, cancel: Cancel | None = No
     if not text:
         raise AIError("The model sent an empty answer.")
     return Answer(text, state["model"], state["stop"] in ("max_tokens", "length"))
+
+
+def _ask_by_hand(request: Prepared, on_text, cancel: Cancel) -> Answer:
+    reply = manual_bridge(f"{request.system}\n\n{request.user}", cancel)
+    if reply is None or cancel.cancelled:
+        raise Cancelled()
+    restorer = StreamRestorer(request.masker)          # hidden host names go back in
+    text = restorer.feed(reply.strip()) + restorer.flush()
+    if not text:
+        raise AIError("The pasted reply is empty.")
+    if on_text:
+        on_text(text)
+    return Answer(text, "the chat you pasted from")
 
 
 def test(cfg: Config, cancel: Cancel | None = None) -> str:

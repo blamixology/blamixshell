@@ -51,7 +51,7 @@ What limits the design:
 
 | | Feature | What it means |
 |---|---|---|
-| ✅ | **AI core (`ai.py`)** | Qt-free. One `ask()` with streaming and cancel, over the standard library only (`urllib`, like the updater). Providers: Anthropic, OpenAI-compatible, Ollama. Errors in plain words (no key, no network, limit reached). |
+| ✅ | **AI core (`ai.py`)** | Qt-free. One `ask()` with streaming and cancel, over the standard library only (`urllib`, like the updater). Providers: Anthropic, OpenAI-compatible, Ollama, and copy and paste into any chat (desktop only). Errors in plain words (no key, no network, limit reached). |
 | ✅ | **Redaction (`redact.py`)** | Masks secrets in text before it leaves the computer: `password=`, private key blocks, bearer tokens, AWS keys, URLs with credentials. Optional masking of host names and IPs, put back in the answer. |
 | ✅ | **Settings → AI** | Provider, model, endpoint, a *Test* button, the masking options, and what each feature sends. The API key is stored in the vault. |
 | ✅ | **Policy and per-server opt-out** | `AI=0` in `policy.ini`; a checkbox on servers and groups. |

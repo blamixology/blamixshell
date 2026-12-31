@@ -237,7 +237,7 @@ When an update is found, an **Update x.y.z** button appears in the status bar. I
 
 ## AI (optional, off by default)
 
-In **Settings → AI** you choose your own provider (Claude, any OpenAI-compatible server such as LM Studio or vLLM, or Ollama on your computer), test it, and try the masking. Then you can ask for explanations and commands; nothing is sent unless you ask:
+In **Settings → AI** you choose your own provider (Claude, any OpenAI-compatible server such as LM Studio or vLLM, or Ollama on your computer), test it, and try the masking. With no API key and no local model, choose **Copy and paste**: BlamixShell shows the masked prompt, you take it to any AI chat (on any plan) and paste the reply back, where it's handled like any other answer (desktop app only, for now). Then you can ask for explanations and commands; nothing is sent unless you ask:
 
 - **A command from your words:** `Ctrl+Shift+A` (or the palette), type what it should do, and you get one command with a line on what it does and a label: only reads, changes something, or can destroy. **Insert at the prompt** types it without pressing Enter; **Save as snippet** keeps it. In the command log it is marked `ai`.
 - **Session notes:** *Session notes* (palette or terminal menu) lists your recordings and command log days. Make a ticket note or a runbook of one, or have snippets proposed; you tick the ones to save.
@@ -347,7 +347,7 @@ blamixshell/
                    following `ssh other` typed in a terminal, through the first server's own ssh
   oskey.py         unlock with the Windows account (DPAPI)
   report.py        Markdown / JSON server report
-  ai.py            Qt-free AI core (Claude, OpenAI-compatible, Ollama); redact.py: masking;
+  ai.py            Qt-free AI core (Claude, OpenAI-compatible, Ollama, copy and paste); redact.py: masking;
                    ai_prompts.py: what the features send; ai_ui.py: Settings → AI
   vault.py         AES-256-GCM + scrypt encrypted store
   models.py        Server / Tunnel / Snippet / Store

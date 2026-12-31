@@ -5,7 +5,7 @@ import threading
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QTextCursor, QTextDocument
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QTextBrowser, QVBoxLayout,
                                QWidget)
 
@@ -18,6 +18,98 @@ from .settings import Settings
 from .theme import C, style_window
 
 _MODELS = {"anthropic": ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]}
+
+
+class PasteDialog(QDialog):
+    """Copy and paste instead of an API: the prompt to take to any AI chat, and a box for its reply."""
+
+    def __init__(self, prompt: str, parent=None):
+        super().__init__(parent)
+        self.prompt = prompt
+        self.setWindowTitle("Ask your AI chat")
+        self.resize(720, 620)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.addWidget(QLabel("1. Copy this prompt into the chat you use. Secrets were removed by pattern "
+                             "matching, which can miss some: look first.", wordWrap=True))
+        self.view = QPlainTextEdit(readOnly=True)
+        self.view.setPlainText(prompt)
+        lay.addWidget(self.view, 3)
+        self.copy_btn = QPushButton("Copy prompt")
+        self.copy_btn.setObjectName("Primary")
+        self.copy_btn.clicked.connect(self._copy)
+        row = QHBoxLayout()
+        row.addWidget(self.copy_btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addWidget(QLabel("2. Paste the whole reply here (the chat's own copy button keeps its formatting).",
+                             wordWrap=True))
+        self.reply = QPlainTextEdit()
+        lay.addWidget(self.reply, 2)
+        self.hint = QLabel("", objectName="Hint", wordWrap=True)
+        lay.addWidget(self.hint)
+        for box in (self.view, self.reply):
+            box.setStyleSheet(f"font-family: {MONO_DEFAULT};")
+        bb = QDialogButtonBox()
+        self.use_btn = bb.addButton("Use this reply", QDialogButtonBox.AcceptRole)
+        bb.addButton(QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        for button in (self.copy_btn, *bb.buttons()):
+            button.setAutoDefault(False)
+        self.reply.textChanged.connect(self._check)
+        self._check()
+        style_window(self)
+
+    def _copy(self) -> None:
+        QGuiApplication.clipboard().setText(self.prompt)
+        self.hint.setText("Copied. Paste it into your AI chat, then copy the reply.")
+
+    def _check(self) -> None:
+        text = self.reply.toPlainText().strip()
+        same = bool(text) and text.split() == self.prompt.split()
+        if same:
+            self.hint.setText("That is the prompt itself. Copy the chat's reply, then paste it here.")
+        self.use_btn.setEnabled(bool(text) and not same)
+
+
+class _Paste(QObject):
+    """Carries a manual request from its worker thread to a PasteDialog. Created with this module, on the
+    UI thread."""
+    wanted = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.wanted.connect(self._open)
+
+    def __call__(self, prompt: str, cancel: ai.Cancel):
+        job = {"prompt": prompt, "cancel": cancel, "reply": None, "done": threading.Event()}
+        self.wanted.emit(job)
+        job["done"].wait()
+        return job["reply"]
+
+    def _open(self, job) -> None:
+        if job["cancel"].cancelled:
+            job["done"].set()
+            return
+        dialog = PasteDialog(job["prompt"], QApplication.activeModalWidget() or QApplication.activeWindow())
+        dialog.setWindowModality(Qt.ApplicationModal)
+        watch = QTimer(dialog)          # the question may be dropped while the window is open
+        watch.timeout.connect(lambda: job["cancel"].cancelled and dialog.reject())
+        watch.start(200)
+
+        def finished(result):
+            if result == QDialog.Accepted:
+                job["reply"] = dialog.reply.toPlainText()
+            job["done"].set()
+            dialog.deleteLater()
+
+        dialog.finished.connect(finished)
+        dialog.show()
+
+
+ai.manual_bridge = _Paste()
 
 
 class _Tester(QObject):
@@ -103,9 +195,13 @@ class AISettings(QWidget):
         self.model.lineEdit().setPlaceholderText("the model's name, as your provider lists it" if p else "")
         self.endpoint.setText(endpoint)
         self.endpoint.setPlaceholderText(p.endpoint if p else "")
-        for w in (self.model, self.endpoint, self.key, self.hosts, self.test_btn):
-            w.setEnabled(bool(p))
-        self.status.clear()
+        for w in (self.model, self.endpoint, self.key, self.test_btn):
+            w.setEnabled(bool(p) and provider != "manual")
+        self.hosts.setEnabled(bool(p))
+        self.status.setStyleSheet("")
+        self.status.setText("Nothing is connected: each time, you copy the prompt into a chat of your choice "
+                            "and paste its reply back. That chat's data settings apply."
+                            if provider == "manual" else "")
         self._kid = ""
         self._load_key()
 
@@ -220,8 +316,9 @@ class SendPreview(QDialog):
         self.resize(720, 540)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 20, 22, 18)
-        head = QLabel(f"To {ai.PROVIDERS[cfg.provider].label}, model {cfg.model}, at {ai.origin(cfg.endpoint)}."
-                      + (" Nothing has been sent yet." if confirm else ""), wordWrap=True)
+        where = ("The prompt you were given to copy." if cfg.provider == "manual" else
+                 f"To {ai.PROVIDERS[cfg.provider].label}, model {cfg.model}, at {ai.origin(cfg.endpoint)}.")
+        head = QLabel(where + (" Nothing has been sent yet." if confirm else ""), wordWrap=True)
         head.setTextFormat(Qt.PlainText)
         lay.addWidget(head)
         view = QPlainTextEdit(readOnly=True)
@@ -406,7 +503,8 @@ class AnswerPanel(QWidget):
         self._request = request
         self._buttons(False)
         seen = ai.seen_key(self._question.kind, self._cfg)
-        if seen not in self.settings.get("ai_seen", []):
+        # copy and paste needs no separate preview: its window shows the text, and only the user takes it out
+        if self._cfg.provider != "manual" and seen not in self.settings.get("ai_seen", []):
             if SendPreview(self._cfg, request, True, self).exec() != QDialog.Accepted:
                 if gen == self._gen:
                     self._request = None
@@ -423,7 +521,7 @@ class AnswerPanel(QWidget):
     def _send(self, gen: int) -> None:
         self._cancel = cancel = ai.Cancel()
         cfg, request, stream = self._cfg, self._request, self._stream
-        self._say(f"Asking {cfg.model} …" + (f"  {self._question.note}" if self._question.note else ""))
+        self._say((f"Asking {cfg.model} …" if cfg.provider != "manual" else "Waiting for your chat's reply …") + (f"  {self._question.note}" if self._question.note else ""))
         self._buttons(True)
 
         def run():
