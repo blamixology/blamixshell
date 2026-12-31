@@ -2,6 +2,14 @@
 
 _Generated automatically from the commit history between release tags. Don't edit by hand._
 
+## [1.19.0](https://github.com/blamixology/blamixshell/releases/tag/v1.19.0) - 2026-12-31
+
+### Fixes
+- Ask Ollama for a context large enough for what is sent (3af6e26)
+
+### Improvements
+- AI features (off by default) and an MCP server (a1def9a)
+
 ## [1.18.8](https://github.com/blamixology/blamixshell/releases/tag/v1.18.8) - 2026-10-21
 
 ### Improvements
