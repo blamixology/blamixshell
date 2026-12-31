@@ -2,6 +2,11 @@
 
 _Generated automatically from the commit history between release tags. Don't edit by hand._
 
+## [1.20.0](https://github.com/blamixology/blamixshell/releases/tag/v1.20.0) - 2026-12-31
+
+### Improvements
+- AI: copy and paste into any chat, for use without an API key or local model (4f381fa)
+
 ## [1.19.0](https://github.com/blamixology/blamixshell/releases/tag/v1.19.0) - 2026-12-31
 
 ### Fixes
